@@ -299,6 +299,9 @@ class Chemicals:
         if ID in self.__dict__:
             raise ValueError(f"{ID} already defined in chemicals")
         setattr(self, ID, chemical)
+
+    def test_print(self):
+        print('Hello World!')
     
     def extend(self, chemicals):
         """Extend with more Chemical objects."""
