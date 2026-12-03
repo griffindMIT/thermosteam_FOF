@@ -31,7 +31,7 @@
 #     update_module(chemicals, numba)
 # use_numba_chemicals()
 # del use_numba_chemicals
-__version__ = "0.55.5+fof"
+__version__ = "0.55.7+fof"
 FORK_OWNER = 'griffindMIT'
 
 from . import thermo

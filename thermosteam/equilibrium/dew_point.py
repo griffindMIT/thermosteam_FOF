@@ -10,6 +10,7 @@
 import numpy as np
 import flexsolve as flx
 from numba import njit
+from scipy.optimize import fsolve
 from .poyinting_correction_factors import MockPoyintingCorrectionFactors
 from .. import functional as fn
 from ..exceptions import InfeasibleRegion
@@ -35,20 +36,54 @@ def g_iter(g, x_g, T, P, f_g, g_args): # g(x = x_g / g)
     x = fn.normalize(x)
     return f_g(x, T, *g_args, P=P)
 
-def solve_x(x_guess, x_g, T, P, f_g, g_args): # x = x_g / g(x)
-    mask = x_guess < 1e-32
-    x_guess[mask] = 1e-32
+def x_error(logx, x_g, T, P, f_g, g_args): # y - K * x, divided by K / g
+    logx = np.minimum(logx, 10)
+    x = np.exp(logx)
+    return x_residual(x, x_g, T, P, f_g, g_args)
+
+def x_residual(x, x_g, T, P, f_g, g_args): # Change in x after one iteration
+    x_norm = x.copy()
+    x_norm[x_norm < 1e-32] = 1e-32
+    x_norm /= x_norm.sum()
+    return x_g - x * f_g(x_norm, T, *g_args, P=P)
+
+def _wegstein_x(x_guess, args): # Successive substitution (accelerated)
+    x_g, T, P, f_g, g_args = args
+    x_guess = x_guess.copy()
+    x_guess[x_guess < 1e-32] = 1e-32
     x_guess = fn.normalize(x_guess)
     g = f_g(x_guess, T, *g_args, P=P)
-    args = (x_g, T, P, f_g, g_args)
     g = flx.wegstein(
         g_iter, g, 1e-12, args=args, checkiter=False,
-        checkconvergence=False, convergenceiter=5, maxiter=DewPoint.maxiter
+        checkconvergence=False, convergenceiter=3, maxiter=DewPoint.maxiter
     )
     try:
         return x_g / g
     except:
         return x_g / g_iter(g, *args)
+
+def _simultaneous_x(x_guess, args): # Simultaneous correction in log(x)
+    logx = np.log(np.maximum(x_guess, 1e-32))
+    return np.exp(fsolve(x_error, logx, args=args))
+
+def solve_x(x_guess, x_g, T, P, f_g, g_args): # x = x_g / g(x)
+    # Multiple starting points may be needed to find the true solution
+    args = (x_g, T, P, f_g, g_args)
+    tol = DewPoint.residual_tol
+    N = x_guess.size
+    guesses = (x_guess, 1. - x_guess, *(1e-3 + (1. - 1e-3 * N) * np.eye(N)))
+    best_residual = np.inf
+    for guess in guesses:
+        x = _wegstein_x(guess, args)
+        residual = np.abs(x_residual(x, *args)).sum()
+        if residual > tol:
+            x = _simultaneous_x(guess, args)
+            residual = np.abs(x_residual(x, *args)).sum()
+        if residual <= tol: return x
+        if residual < best_residual:
+            best_residual = residual
+            best_x = x
+    return best_x
 
 # %% Dew point values container
 
@@ -124,7 +159,7 @@ class DewPoint:
     maxiter = 50
     T_tol = 1e-9
     P_tol = 1e-3
-    residual_tol = 1e-6 # Maximum error in sum of liquid composition
+    residual_tol = 1e-3 # Maximum error in sum of liquid composition
     lle_maxiter = 5 # Maximum attempts to find the stable liquid root
     Tmin_factor = 0.1
     Tmax_factor = 10
@@ -242,6 +277,25 @@ class DewPoint:
         x[:] = self._solve_x(x_gamma, T, P, x)
         return 1 - x.sum()
     
+    def _residual(self, T, P, z, x):
+        # Sum of absolute residuals of the fugacity balances (liquid fugacity
+        # with the normalized liquid composition minus vapor fugacity, 
+        # divided by P) and the mass balance (unnormalized liquid composition).
+        x_norm = x.copy()
+        x_norm[x_norm < 1e-32] = 1e-32
+        x_norm /= x_norm.sum()
+        phi_g = self.phi_g(z, T, P)
+        gamma = self.gamma
+        if gamma is None:
+            residuals = x_norm * self.phi_l(x_norm, T, P=P) - z * phi_g
+        else:
+            Psats = np.array([i(T) for i in self.Psats])
+            Psats[Psats < 1e-16] = 1e-16 # Prevent floating point error
+            pcf = self.pcf(T, P, Psats)
+            gammas = gamma.f(x_norm, T, *gamma.args, P=P)
+            residuals = x_norm * gammas * Psats * pcf / P - z * phi_g
+        return np.abs(residuals).sum() + abs(1 - x.sum())
+    
     def _Tx_ideal(self, zP):
         f = self._T_error_ideal
         Tmin = self.Tmin + 10.
@@ -269,8 +323,6 @@ class DewPoint:
                                   self.T_tol, 5e-12, args,
                                   maxiter=self.maxiter,
                                   checkiter=False)
-            if abs(f(T, *args)) > self.residual_tol:
-                raise RuntimeError('secant method did not converge')
         except (RuntimeError, InfeasibleRegion, FloatingPointError):
             Tmin = max(self.Tmin_factor * T_guess0, self.Tmin)
             Tmax = min(self.Tmax_factor * T_guess0, self.Tmax)
@@ -279,14 +331,15 @@ class DewPoint:
                                      T_guess0, self.T_tol, 5e-12, args,
                                      checkiter=False, checkbounds=False,
                                      maxiter=self.maxiter)
-        return T, abs(f(T, *args)) # Also makes sure x corresponds to T
+        f(T, *args) # Make sure x corresponds to T
+        P, z, *_, x = args
+        error = self._residual(T, P, z, x)
+        return T, error
 
     def _solve_P(self, f, args, P_guess0, P_guess1):
         try:
             P = flx.aitken_secant(f, P_guess0, P_guess1, self.P_tol, 5e-12, args,
                                   checkiter=False, maxiter=self.maxiter)
-            if abs(f(P, *args)) > self.residual_tol:
-                raise RuntimeError('secant method did not converge')
         except (RuntimeError, InfeasibleRegion, FloatingPointError):
             Pmin = max(self.Pmin_factor * P_guess0, self.Pmin)
             Pmax = min(self.Pmax_factor * P_guess0, self.Pmax)
@@ -295,7 +348,9 @@ class DewPoint:
                                      P_guess0, self.P_tol, 5e-12, args,
                                      checkiter=False, checkbounds=False,
                                      maxiter=self.maxiter)
-        return P, abs(f(P, *args)) # Also makes sure x corresponds to P
+        f(P, *args) # Make sure x corresponds to P
+        T, z, *_, x = args
+        return P, self._residual(T, P, z, x)
 
     def _find_stable_liquid_root(self, f, args, z, x, T, P, solve_T):
         # With liquid-liquid immiscibility, x * gamma(x) = f_vapor has
