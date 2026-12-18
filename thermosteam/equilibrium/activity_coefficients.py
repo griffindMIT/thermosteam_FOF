@@ -207,10 +207,10 @@ def gamma_modified_UNIFAC(x, T, interactions,
                 loggammacs_modified_UNIFAC(qs, rs, rs_p, x_sub),
                 psis, chem_Qfractions, group_psis
             )
-        for i, j in enumerate(index):
-            value = gamma_sub[i]
-            if np.isnan(value): continue
-            gamma[j] = value
+            for i, j in enumerate(index): # indented 12/18/26 to fix zero-xsum issue
+                value = gamma_sub[i]
+                if np.isnan(value): continue
+                gamma[j] = value
     return gamma
 
 # %% Analytical derivatives of group activity coefficients
